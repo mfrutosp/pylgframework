@@ -1,0 +1,10 @@
+offset_kpc: 67.74245149933203
+offset_along_major_kpc: 65.98587405492937
+sigma_mc_major_kpc: 53.553025263133364
+offset_in_sigma_mc: 1.2321595975336046
+sigma_lin_major_kpc: 58.84414091353728
+offset_in_sigma_lin: 1.1213669369714447
+fiducial_a: wu2026
+fiducial_b: vdm2012
+n: 1000
+seed: 3000
