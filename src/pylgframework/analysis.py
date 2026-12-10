@@ -86,6 +86,10 @@ _CATEGORIES = {"m": "masses", "mu": "distance moduli", "pmra": "proper motions",
                "pmdec": "proper motions", "vlos": "line-of-sight velocities"}
 _POS_AXES = ["x", "y", "z"]
 
+# pretty display names for figure titles and axis labels
+_PRETTY = {"wu2026": "Wu", "sawala2025": "Sawala", "vdm2019": "vdM+19",
+           "vdm2012": "vdM+12", "vdm2012_3b": "vdM+12 (3)"}
+
 
 # --------------------------------------------------------------------- helpers
 def _sig_and_keys(source, sigmas):
@@ -260,7 +264,7 @@ def _latex_table(df, caption, label, col_fmt=None):
 
 def report(outdir="report", fiducials=("wu2026", "sawala2025"), n=1000,
            seeds=(2000, 3000), membership="4", truncation_n=200_000,
-           truncation_seed=12345, figures=True, step=0.01):
+           truncation_seed=12345, figures=True, step=0.01, audit_seed=3000):
     """Regenerate every table (and optionally figure) of the manuscript.
 
     One call, one directory: ``report("report")`` produces, with the public
@@ -342,7 +346,10 @@ def report(outdir="report", fiducials=("wu2026", "sawala2025"), n=1000,
                       os.path.join(outdir, "fig_cloud.pdf"))
             fig_audit_plane({nm: out["fiducials"][nm]["result"] for nm in fiducials},
                             os.path.join(outdir, "fig_audit_plane.pdf"),
-                            extra=("vdm2012", "vdm2012_3b"))
+                            extra=("vdm2012", "vdm2012_3b"),
+                            audit_ref=barycentre(_get_fiducial(fiducials[0]),
+                                                 n=n, seed=audit_seed,
+                                                 membership=membership))
         except ImportError:
             print("matplotlib not available: tables written, figures skipped "
                   '(pip install "pylgframework[viz]")')
@@ -361,31 +368,45 @@ def _plt():
 
 
 def fig_kde_components(results, path, k=2.0):
-    """Marginal density of every coordinate per fiducial, with the median
-    +/- k sigma region shaded and the measured coverage in each panel title."""
+    """Marginal KDE of the barycentre cloud per coordinate, median +/- k
+    sigma region shaded, Gaussian of equal mean and sigma overlaid, coverage
+    and sample skewness in each panel title (fig_clouds_6d.py style)."""
     plt = _plt()
+    from scipy.stats import gaussian_kde, norm, skew
+    lab = ["x (kpc)", "y (kpc)", "z (kpc)",
+           "$v_x$ (km s$^{-1}$)", "$v_y$ (km s$^{-1}$)", "$v_z$ (km s$^{-1}$)"]
     names = list(results)
-    fig, axes = plt.subplots(2 * len(names), 3, figsize=(12, 3.2 * 2 * len(names)),
-                             sharex="row")
+    fig, axes = plt.subplots(2 * len(names), 3, figsize=(7.5, 4.9 * len(names)))
     for r, name in enumerate(names):
         res = results[name]
         X = res.cloud[_BC_COLS].to_numpy(float)
-        c, sd = np.median(X, axis=0), X.std(axis=0, ddof=1)
-        lo, hi = c - k * sd, c + k * sd
-        inside = (X >= lo) & (X <= hi)
-        for a, ax in enumerate(_AXES):
+        med, sd = np.median(X, axis=0), X.std(axis=0, ddof=1)
+        pretty = _PRETTY.get(name, name)
+        for a in range(6):
             panel = axes[2 * r + a // 3, a % 3]
-            panel.hist(X[:, a], bins=40, density=True, color="#9ec5e8",
-                       edgecolor="none", alpha=0.9)
-            xs = np.linspace(lo[a], hi[a], 200)
-            panel.axvspan(lo[a], hi[a], color="#f7c873", alpha=0.45, lw=0)
-            panel.axvline(c[a], color="#1a4d70", lw=1.5)
-            panel.axvline(lo[a], color="#1a4d70", ls="--", lw=0.9)
-            panel.axvline(hi[a], color="#1a4d70", ls="--", lw=0.9)
-            panel.set_title("%s | %s: coverage %.1f%% (N=%d, seed=%d)"
-                            % (name, ax, 100 * inside[:, a].mean(), res.n, res.seed),
-                            fontsize=9)
-    fig.tight_layout()
+            x = X[:, a]
+            lo, hi = med[a] - k * sd[a], med[a] + k * sd[a]
+            cov = float((np.abs(x - med[a]) <= k * sd[a]).mean() * 100)
+            grid = np.linspace(x.min() - 0.3 * sd[a], x.max() + 0.3 * sd[a], 400)
+            kde = gaussian_kde(x)(grid)
+            panel.plot(grid, kde, color="#20324c", lw=2, label="KDE of the cloud")
+            m = (grid >= lo) & (grid <= hi)
+            panel.fill_between(grid[m], 0, kde[m], color="#5a8fc7", alpha=0.55,
+                               label="inside median$\\pm2\\sigma$")
+            panel.plot(grid, norm.pdf(grid, x.mean(), sd[a]), color="#d98a1f",
+                       lw=1.6, ls=(0, (5, 2)), label="Gaussian, same mean and $\\sigma$")
+            panel.axvline(med[a], color="#b3402e", lw=1.8, label="median")
+            panel.axvline(lo, color="gray", ls="--", lw=1)
+            panel.axvline(hi, color="gray", ls="--", lw=1)
+            g1 = skew(x)
+            panel.set_title("%s: %s\ncoverage %.1f%%  |  $\\gamma_1=%+.2f$"
+                            % (pretty, lab[a], cov, g1), fontsize=10)
+            panel.set_yticks([])
+            if a % 3 == 0:
+                panel.set_ylabel("density (KDE)")
+            if r == 0 and a == 0:
+                panel.legend(fontsize=8.5, loc="upper left")
+    fig.tight_layout(h_pad=1.6)
     fig.savefig(path)
     plt.close(fig)
     return path
@@ -398,18 +419,26 @@ def fig_cloud(result, path):
     X = result.cloud[["bc0_x", "bc0_y", "bc0_z"]].to_numpy(float)
     a, U = result.principal_axes
     fig, panels = plt.subplots(1, 3, figsize=(13, 4))
+    C_world = U @ np.diag(np.asarray(a, float) ** 2) @ U.T
+    t = np.linspace(0, 2 * np.pi, 240)
     for panel, (i, j) in zip(panels[:2], [(0, 1), (0, 2)]):
-        panel.scatter(X[:, i], X[:, j], s=4, alpha=0.35, color="#2471a3", lw=0)
+        panel.scatter(X[:, i], X[:, j], s=4, alpha=0.35, color="#5a8fc7", lw=0)
+        w2, V2 = np.linalg.eigh(C_world[np.ix_((i, j), (i, j))])
         for kk, style in ((1, "-"), (2, "--")):
-            t = np.linspace(0, 2 * np.pi, 200)
-            ell = np.vstack([kk * a[p] * np.cos(t) for p in range(3)])
-            pts = U @ ell
-            panel.plot(result.median_position[i] + pts[i], result.median_position[j] + pts[j],
-                       color="#8e4429", lw=1.0, ls=style)
+            circ = np.vstack([kk * np.sqrt(w2[0]) * np.cos(t),
+                              kk * np.sqrt(w2[1]) * np.sin(t)])
+            pts = V2 @ circ
+            panel.plot(result.median_position[i] + pts[0], result.median_position[j] + pts[1],
+                       color="#b3402e", lw=1.2, ls=style)
+        panel.scatter([result.median_position[i]], [result.median_position[j]],
+                      marker="*", s=200, color="#e6b800", zorder=6, label="nominal")
         panel.set_xlabel("x (kpc)")
         panel.set_ylabel("y (kpc)" if j == 1 else "z (kpc)")
+    panels[0].legend(fontsize=8, loc="upper left")
     panels[2].scatter(result.cloud.bc0_ra, result.cloud.bc0_dec, s=4, alpha=0.35,
-                      color="#2471a3", lw=0)
+                      color="#5a8fc7", lw=0)
+    panels[2].scatter([result.cloud.bc0_ra.median()], [result.cloud.bc0_dec.median()],
+                      marker="*", s=200, color="#e6b800", zorder=6)
     panels[2].set_xlabel("RA (deg)")
     panels[2].set_ylabel("Dec (deg)")
     fig.suptitle("Barycentre cloud | %s | N=%d, seed=%d" % (result.fiducial, result.n, result.seed))
@@ -424,12 +453,14 @@ def fig_shares_combined(lins, path):
     velocity (mean of vx,vy,vz)."""
     plt = _plt()
     names = list(lins)
-    fig, panels = plt.subplots(1, 2, figsize=(11, 4))
-    colors = {"masses": "#c0392b", "distance moduli": "#e1a30c",
-              "proper motions": "#2471a3", "line-of-sight velocities": "#7d3c98"}
+    pretty = [_PRETTY.get(nm, nm) for nm in names]
+    fig, panels = plt.subplots(1, 2, figsize=(13, 5))
+    colors = {"masses": "#20324c", "distance moduli": "#5a8fc7",
+              "proper motions": "#b3402e", "line-of-sight velocities": "#777777"}
     for panel, tier, axes in zip(panels, ("position", "velocity"),
                                  (_POS_AXES, ["vx", "vy", "vz"])):
         bottom = np.zeros(len(names))
+        x = np.arange(len(names))
         for cat, col in colors.items():
             vals = []
             for nm in names:
@@ -439,12 +470,14 @@ def fig_shares_combined(lins, path):
                     keys = [k for k in sh[ax].index if _CATEGORIES[k.split(":", 1)[1]] == cat]
                     tot += float(sh[ax][keys].sum())
                 vals.append(100.0 * tot / len(axes))
-            panel.bar(names, vals, bottom=bottom, color=col, label=cat)
+            panel.bar(x, vals, 0.7, bottom=bottom, color=col, label=cat)
             bottom += np.array(vals)
+        panel.set_xticks(x)
+        panel.set_xticklabels(pretty, rotation=20, ha="right")
         panel.set_ylim(0, 100)
-        panel.set_ylabel("share (%)")
-        panel.set_title("%s tier" % tier)
-        panel.legend(fontsize=8)
+        panel.set_ylabel("fractional variance contribution (%)")
+        panel.set_title("%s uncertainty budget" % tier)
+        panel.legend(fontsize=8, loc="best")
     fig.tight_layout()
     fig.savefig(path)
     plt.close(fig)
@@ -453,22 +486,35 @@ def fig_shares_combined(lins, path):
 
 def fig_cmb_growth(result, path, vcmb_ref=(627.0, 22.0)):
     """(a) CMB-frame speed per membership vs the COBE dipole value;
-    (b) growth of the 2-to-4 membership drift over 10 Gyr."""
+    (b) growth of the cloud when each barycentre advances with its own
+    velocity (0, 5, 10 Gyr), each epoch recentred on its own median."""
     plt = _plt()
+    from pylgframework.constants import KMS
     fig, panels = plt.subplots(1, 2, figsize=(11, 4))
+    style = {"2": ("#20324c", "MW+M31"), "3M": ("#d98a1f", "+M33"),
+             "3L": ("#1e7d46", "+LMC"), "4": ("#b3402e", "4-body")}
     for tag in MEMBERSHIPS:
-        col = "vcmb_%s_kms" % tag
-        panels[0].hist(result.cloud[col], bins=35, alpha=0.45, label="membership '%s'" % tag)
+        col, lab = style[tag]
+        panels[0].hist(result.cloud["vcmb_%s_kms" % tag], bins=35, lw=1.6,
+                       histtype="step", density=True, color=col, label=lab)
     panels[0].axvspan(vcmb_ref[0] - vcmb_ref[1], vcmb_ref[0] + vcmb_ref[1],
-                     color="k", alpha=0.12)
+                     color="gray", alpha=0.25)
     panels[0].axvline(vcmb_ref[0], color="k", lw=1.2)
-    panels[0].set_xlabel("barycentre speed w.r.t. the CMB (km/s)")
+    panels[0].set_xlabel("$v_{\\rm BC,\\,CMB}$ (km s$^{-1}$)")
+    panels[0].set_ylabel("density")
+    panels[0].set_title("(a) membership dependence vs CMB", fontsize=10)
     panels[0].legend(fontsize=8)
-    for T in (5.0, 10.0):
-        col = "drift_2to4_%gGyr_kpc" % T
-        panels[1].hist(result.cloud[col], bins=35, alpha=0.5, label="%g Gyr (median %.0f kpc)"
-                       % (T, result.cloud[col].median()))
-    panels[1].set_xlabel("2-body to 4-body drift (kpc)")
+    x0 = result.cloud[["bc0_x", "bc0_y"]].to_numpy(float)
+    v0 = result.cloud[["bc0_vx", "bc0_vy"]].to_numpy(float)
+    for T, col in ((0.0, "#a8c4dd"), (5.0, "#d98a1f"), (10.0, "#e8a0b8")):
+        d = x0 + v0 * KMS * T
+        d = d - np.median(d, axis=0)
+        panels[1].scatter(d[:, 0], d[:, 1], s=4, alpha=0.35, color=col, lw=0,
+                          label="t = %g Gyr" % T)
+    panels[1].set_aspect("equal")
+    panels[1].set_xlabel("$\\Delta$X (kpc)")
+    panels[1].set_ylabel("$\\Delta$Y (kpc)")
+    panels[1].set_title("(b) uncertainty growth", fontsize=10)
     panels[1].legend(fontsize=8)
     fig.suptitle("%s | N=%d, seed=%d" % (result.fiducial, result.n, result.seed))
     fig.tight_layout()
@@ -477,34 +523,57 @@ def fig_cmb_growth(result, path, vcmb_ref=(627.0, 22.0)):
     return path
 
 
-def fig_audit_plane(results, path, extra=("vdm2012", "vdm2012_3b")):
-    """Nominal barycentres of the fiducials in the principal-axis frame of the
-    reference ensemble, with its 1/2 sigma covariance ellipses."""
+def fig_audit_plane(results, path, extra=("vdm2012", "vdm2012_3b"),
+                    audit_ref=None):
+    """Nominal barycentres of the fiducials in the principal-axis frame of
+    the audit ensemble (audit_ref, seed 3000 of the paper; falls back to the
+    first result), with its 1/2 sigma covariance ellipses."""
     plt = _plt()
     ref_name = list(results)[0]
-    ref = results[ref_name]
+    ref = audit_ref if audit_ref is not None else results[ref_name]
     a, U = ref.principal_axes
-    m = ref.median_position
+    m = linearised_sigmas(ref_name)["nominal"][:3]
     fig, panel = plt.subplots(figsize=(6.5, 5.5))
-    t = np.linspace(0, 2 * np.pi, 200)
+    t = np.linspace(0, 2 * np.pi, 240)
     for kk, style in ((1, "-"), (2, "--")):
-        ell = np.vstack([kk * a[p] * np.cos(t) for p in range(3)])
-        pts = U @ ell
-        panel.plot(pts[0], pts[1], color="#5a6d7a", lw=1.0, ls=style)
+        panel.plot(kk * a[0] * np.cos(t), kk * a[1] * np.sin(t),
+                   color="crimson", lw=1.5, ls=style,
+                   label="%d$\\sigma$ covariance" % kk)
     X = ref.cloud[["bc0_x", "bc0_y", "bc0_z"]].to_numpy(float) - m
     P = (U.T @ X.T).T
-    panel.scatter(P[:, 0], P[:, 1], s=4, alpha=0.3, color="#85a7c2", lw=0)
+    panel.scatter(P[:, 0], P[:, 1], s=2, alpha=0.3, color="royalblue", lw=0,
+                  label="MC realizations")
+    b_pts = {}
     for name in list(results)[1:] + list(extra):
         lin = linearised_sigmas(name)
         b = lin["nominal"][:3] - m
         p = U.T @ b
-        panel.scatter([p[0]], [p[1]], marker="^", s=90, zorder=5, label=name)
-    panel.scatter([0], [0], marker="*", s=140, color="#1e7d46", zorder=6,
-                  label="%s (origin)" % ref_name)
+        b_pts[name] = p
+        if name == "vdm2012":
+            panel.scatter([p[0]], [p[1]], marker="o", s=60, color="red", zorder=6,
+                          label="Historical fiducial (vdm2012)")
+        elif name == "vdm2012_3b":
+            panel.scatter([p[0]], [p[1]], marker="^", s=70, facecolors="none",
+                          edgecolors="red", zorder=6, label="vdM2012, 3-body variant")
+        else:
+            panel.scatter([p[0]], [p[1]], marker="^", s=60, zorder=5,
+                          label=_PRETTY.get(name, name))
+    panel.scatter([0], [0], marker="o", s=60, color="green", zorder=7,
+                  label="Modern nominal (%s)" % _PRETTY.get(ref_name, ref_name))
+    if "vdm2012" in b_pts:
+        p = b_pts["vdm2012"]
+        off = float(np.linalg.norm(p))
+        ratio = abs(float(p[0])) / float(a[0])
+        panel.annotate("Hidden systematic offset of %.0f kpc (%.1f$\\sigma$)"
+                       % (off, ratio),
+                       xy=(p[0], p[1]), xytext=(p[0] * 0.45, p[1] * 0.45 + 12),
+                       arrowprops=dict(arrowstyle="->", lw=1), fontsize=9)
+    panel.grid(True, linestyle=":", alpha=0.6)
     panel.set_aspect("equal")
-    panel.set_xlabel("principal axis 1 (kpc)")
-    panel.set_ylabel("principal axis 2 (kpc)")
-    panel.legend(fontsize=8)
+    panel.set_xlabel("Major axis (aligned with MW--M31, kpc)")
+    panel.set_ylabel("Intermediate axis (kpc)")
+    panel.legend(fontsize=8, loc="lower left", bbox_to_anchor=(0.0, 1.01),
+                 ncol=3, frameon=False, columnspacing=1.2, handlelength=1.4)
     fig.tight_layout()
     fig.savefig(path)
     plt.close(fig)
